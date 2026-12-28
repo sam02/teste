@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import time
@@ -59,17 +60,34 @@ class PublicadorMQTT:
 
     def __init__(self, configuracao: ConfiguracaoMQTT) -> None:
         self.configuracao = configuracao
-        self.cliente = mqtt.Client(client_id=configuracao.client_id)
+        self.cliente = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2, client_id=configuracao.client_id
+        )
+        self.cliente.reconnect_delay_set(min_delay=1, max_delay=30)
+        self.cliente.max_queued_messages_set(10)
 
     def conectar(self) -> None:
-        self.cliente.connect(self.configuracao.broker, self.configuracao.porta)
+        self.cliente.connect_async(self.configuracao.broker, self.configuracao.porta)
+        codigo = self.cliente.loop_start()
+        if codigo != mqtt.MQTT_ERR_SUCCESS:
+            raise RuntimeError(mqtt.error_string(codigo))
+
+    def conectado(self) -> bool:
+        return self.cliente.is_connected()
 
     def publicar(self, mensagem: str) -> None:
         resultado = self.cliente.publish(self.configuracao.topico, mensagem, qos=self.configuracao.qos)
-        resultado.wait_for_publish()
+        if resultado.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise RuntimeError(mqtt.error_string(resultado.rc))
+        resultado.wait_for_publish(timeout=10)
+        if not resultado.is_published():
+            raise TimeoutError("Sem confirmação MQTT após 10 segundos")
 
     def desconectar(self) -> None:
-        self.cliente.disconnect()
+        try:
+            self.cliente.disconnect()
+        finally:
+            self.cliente.loop_stop()
 
 
 class AplicacaoSensorTemperatura:
@@ -82,14 +100,23 @@ class AplicacaoSensorTemperatura:
 
     def executar(self) -> None:
         self.publicador.conectar()
-        print("Conectado ao broker MQTT. Enviando leituras... (CTRL+C para parar)")
+        print("Iniciando sensor MQTT... (CTRL+C para parar)")
 
         try:
             while True:
+                if not self.publicador.conectado():
+                    print("Aguardando conexão MQTT...")
+                    time.sleep(self.intervalo_segundos)
+                    continue
+
                 dados = self.sensor.gerar_dados()
                 payload = json.dumps(dados, ensure_ascii=False)
-                self.publicador.publicar(payload)
-                print(f"Publicado no tópico '{self.publicador.configuracao.topico}': {payload}")
+                try:
+                    self.publicador.publicar(payload)
+                except (RuntimeError, TimeoutError) as erro:
+                    print(f"Publicação sem confirmação: {erro}")
+                else:
+                    print(f"Publicado no tópico '{self.publicador.configuracao.topico}': {payload}")
 
                 if dados["alerta_temp_alta"]:
                     print(
@@ -106,9 +133,13 @@ class AplicacaoSensorTemperatura:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--broker", default="broker.hivemq.com")
+    parser.add_argument("--porta", type=int, default=1883)
+    args = parser.parse_args()
     configuracao = ConfiguracaoMQTT(
-        broker="test.mosquitto.org",
-        porta=1883,
+        broker=args.broker,
+        porta=args.porta,
         topico="casa/sala/temperatura",
     )
 
